@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   CATENARY_WIRE_Y,
@@ -11,6 +12,7 @@ import { loadPhotoMap, loadScannedPBR } from './realAssets';
 import { tagInteractive, type TrainBuilderResult, type TrainUpdateContext } from './trains/types';
 
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 const gltfCache = new Map<string, Promise<GLTF>>();
 
 const ASSET_BASE = import.meta.env.BASE_URL;
