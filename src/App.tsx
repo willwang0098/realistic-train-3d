@@ -100,6 +100,7 @@ export function App() {
   const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('overview');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('day');
   const [muted, setMuted] = useState(false);
+  const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [showHotspots, setShowHotspots] = useState(true);
   const [hotspots, setHotspots] = useState<ProjectedHotspot[]>([]);
   const [notice, setNotice] = useState<ToastNotice | null>({
@@ -155,8 +156,25 @@ export function App() {
       'fuxing'
     );
     managerRef.current = mgr;
+    const unsubAudio = mgr.audio.subscribe((snap) => {
+      setAudioUnlocked(snap.unlocked);
+      setMuted(snap.muted);
+    });
+
+    const unlockOnce = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-sound-btn]')) return;
+      void mgr.audio.unlock();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { capture: true });
+    window.addEventListener('touchstart', unlockOnce, { capture: true });
+    window.addEventListener('keydown', unlockOnce, { capture: true });
 
     return () => {
+      window.removeEventListener('pointerdown', unlockOnce, { capture: true });
+      window.removeEventListener('touchstart', unlockOnce, { capture: true });
+      window.removeEventListener('keydown', unlockOnce, { capture: true });
+      unsubAudio();
       mgr.dispose();
       managerRef.current = null;
     };
@@ -194,9 +212,23 @@ export function App() {
   };
 
   const handleToggleMute = () => {
+    const audio = managerRef.current?.audio;
+    if (!audio) return;
+    if (!audioUnlocked) {
+      // First click while browser hasn't unlocked WebAudio yet: unlock + play gentle chime instead of muting!
+      audio.setMuted(false);
+      void audio.unlock().then((ok) => {
+        if (ok) audio.playDoorSound(true);
+      });
+      showToast('声音已开启', '已激活实时引擎声、轮轨声与鸣笛音效（iPhone 请确认侧边静音键未关闭）。');
+      return;
+    }
     const next = !muted;
     setMuted(next);
-    managerRef.current?.audio.setMuted(next);
+    audio.setMuted(next);
+    if (!next) {
+      audio.playDoorSound(true);
+    }
   };
 
   const spec = TRAIN_SPECS[activeTrain];
@@ -273,12 +305,13 @@ export function App() {
           </button>
           <button
             type="button"
-            className="swiss-tool-btn"
+            data-sound-btn="true"
+            className={`swiss-tool-btn ${!audioUnlocked ? 'active' : ''}`}
             onClick={handleToggleMute}
-            title="开关音效"
+            title="开启或静音全部火车音效"
           >
             {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-            <span>{muted ? '静音' : '音效'}</span>
+            <span>{!audioUnlocked ? '点此开声' : muted ? '已静音' : '音效开'}</span>
           </button>
         </div>
       </header>

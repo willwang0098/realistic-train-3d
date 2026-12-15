@@ -132,11 +132,11 @@ export class TrainSceneManager {
     const initW = Math.max(1, container.clientWidth);
     const initH = Math.max(1, container.clientHeight);
     const initAspect = initW / initH;
-    this.camera = new THREE.PerspectiveCamera(initAspect < 0.85 ? 58 : 42, initAspect, 0.15, 650);
+    this.camera = new THREE.PerspectiveCamera(initAspect < 0.85 ? 58 : 42, initAspect, 0.1, 650);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
-    this.controls.minDistance = 1.4;
+    this.controls.minDistance = 0.35;
     this.controls.maxDistance = 96;
     this.controls.maxPolarAngle = Math.PI * 0.492; // Stay cleanly above ballast ground
 
@@ -253,7 +253,7 @@ export class TrainSceneManager {
 
   public selectTrain(id: TrainId): void {
     if (this.activeTrainId === id) return;
-    this.audio.unlock();
+    void this.audio.unlock();
     this.activeTrainId = id;
     this.getOrBuildTrain(id);
     (Object.keys(this.trains) as TrainId[]).forEach((k) => {
@@ -286,6 +286,7 @@ export class TrainSceneManager {
   }
 
   public setTimeOfDay(tod: TimeOfDay): void {
+    void this.audio.unlock();
     this.currentTod = tod;
 
     if (tod === 'day') {
@@ -500,11 +501,11 @@ export class TrainSceneManager {
         this.applyCameraPreset('wheelRail', false);
         break;
       case 'cab':
-        this.state.cutawayMode = true;
+        this.state.cutawayMode = false;
         this.applyCameraPreset('cab', false);
         break;
       case 'cabin':
-        this.state.cutawayMode = true;
+        this.state.cutawayMode = false;
         this.applyCameraPreset('cabin', false);
         break;
       default:
@@ -518,6 +519,7 @@ export class TrainSceneManager {
   }
 
   public applyCameraPreset(preset: CameraPresetId, instant = false): void {
+    if (!instant) void this.audio.unlock();
     this.activeCameraPreset = preset;
 
     const pos = new THREE.Vector3();
@@ -549,42 +551,47 @@ export class TrainSceneManager {
         target.set(17.5, 0.68, 0.75);
       }
     } else if (preset === 'cab') {
-      this.state.cutawayMode = true;
+      // Enter directly INSIDE the locomotive cab facing controls & forward track windshield view
+      this.state.cutawayMode = false;
       if (this.activeTrainId === 'steam') {
         this.state.fireboxOpen = true;
-        pos.set(7.0, 3.0, -4.6);
-        target.set(10.15, 2.35, 0);
+        pos.set(9.88, 2.86, 0.42);
+        target.set(12.05, 2.72, -0.04);
       } else if (this.activeTrainId === 'green') {
-        pos.set(27.2, 3.35, -4.8);
-        target.set(21.6, 2.65, 0);
+        pos.set(21.45, 3.38, 0.0);
+        target.set(23.6, 3.02, 0);
       } else {
-        pos.set(25.6, 3.15, -4.6);
-        target.set(19.6, 2.4, 0);
+        pos.set(20.22, 2.98, 0.0);
+        target.set(23.8, 2.68, 0.0);
       }
       this.callbacks.onStateSync({ ...this.state });
     } else if (preset === 'cabin') {
-      this.state.cutawayMode = true;
+      // Step directly INSIDE Coach 1's center passenger aisle between seats & tables
+      this.state.cutawayMode = false;
       if (this.activeTrainId === 'steam') {
-        pos.set(-4.5, 3.55, -6.2);
-        target.set(-11.0, 2.2, 0);
+        pos.set(-8.2, 2.66, 0.0);
+        target.set(-4.8, 2.38, 0);
       } else if (this.activeTrainId === 'green') {
-        pos.set(-3.2, 3.55, -6.2);
-        target.set(-9.5, 2.2, 0);
+        pos.set(-6.8, 2.66, 0.0);
+        target.set(-3.4, 2.38, 0);
       } else {
-        pos.set(-2.8, 3.55, -6.2);
-        target.set(-9.0, 2.2, 0);
+        pos.set(-14.6, 2.64, 0.0);
+        target.set(-10.8, 2.36, 0);
       }
       this.callbacks.onStateSync({ ...this.state });
     } else if (preset === 'mechanism') {
       if (this.activeTrainId === 'steam') {
         this.state.fireboxOpen = true;
         this.state.cutawayMode = true;
-        pos.set(7.2, 2.9, -4.4);
-        target.set(10.15, 2.25, 0);
+        pos.set(7.6, 3.0, -4.4);
+        target.set(11.9, 2.5, 0);
       } else if (this.activeTrainId === 'green') {
+        this.state.engineHoodOpen = true;
+        this.state.cutawayMode = true;
         pos.set(17.5, 3.85, -7.2);
         target.set(13.5, 2.35, 0);
       } else {
+        this.state.cutawayMode = false;
         pos.set(13.2, 6.05, -5.2);
         target.set(8.1, 4.95, 0);
       }

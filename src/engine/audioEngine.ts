@@ -1,85 +1,204 @@
 import type { TrainId } from '../types/train';
 
+export interface AudioStatusSnapshot {
+  unlocked: boolean;
+  muted: boolean;
+}
+
 export class TrainAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
+  private whiteNoiseBuffer: AudioBuffer | null = null;
+  private brownNoiseBuffer: AudioBuffer | null = null;
 
-  // Continuous engine loop nodes
+  // Continuous engine & airflow loop nodes
   private loopSource: AudioBufferSourceNode | null = null;
   private loopFilter: BiquadFilterNode | null = null;
   private loopGain: GainNode | null = null;
 
-  // Fuxing traction inverter / electric hum oscillator
-  private inverterOsc: OscillatorNode | null = null;
-  private inverterGain: GainNode | null = null;
+  // Primary & harmonic continuous traction oscillators (VVVF / diesel)
+  private toneOscA: OscillatorNode | null = null;
+  private toneOscB: OscillatorNode | null = null;
+  private toneFilter: BiquadFilterNode | null = null;
+  private toneGain: GainNode | null = null;
+
+  // Diesel pulse LFO
+  private lfoOsc: OscillatorNode | null = null;
+  private lfoGain: GainNode | null = null;
 
   private muted = false;
   private initialized = false;
+  private statusListeners = new Set<(status: AudioStatusSnapshot) => void>();
 
-  public unlock(): void {
-    if (this.initialized) {
-      if (this.ctx?.state === 'suspended') {
-        void this.ctx.resume();
+  public subscribe(listener: (status: AudioStatusSnapshot) => void): () => void {
+    this.statusListeners.add(listener);
+    listener(this.getStatus());
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  public getStatus(): AudioStatusSnapshot {
+    const running = this.initialized && this.ctx?.state === 'running';
+    return {
+      unlocked: Boolean(running),
+      muted: this.muted,
+    };
+  }
+
+  private notifyStatus(): void {
+    const snap = this.getStatus();
+    this.statusListeners.forEach((fn) => fn(snap));
+  }
+
+  public unlock(): Promise<boolean> {
+    try {
+      const nav = navigator as unknown as { audioSession?: { type: string } };
+      if (nav.audioSession) {
+        nav.audioSession.type = 'playback';
       }
-      return;
+    } catch {
+      // Ignore if AudioSession API is unavailable
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    if (!this.initialized) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return Promise.resolve(false);
 
-    this.ctx = new AudioCtx();
-    this.masterGain = this.ctx.createGain();
-    this.masterGain.gain.value = this.muted ? 0 : 0.36;
-    this.masterGain.connect(this.ctx.destination);
+      this.ctx = new AudioCtx();
+      this.ctx.addEventListener('statechange', () => this.notifyStatus());
 
-    // Precompute 2-second filtered pink/brown noise buffer for steam & rolling wind
-    const sampleRate = this.ctx.sampleRate;
-    const len = sampleRate * 2;
-    this.noiseBuffer = this.ctx.createBuffer(1, len, sampleRate);
-    const data = this.noiseBuffer.getChannelData(0);
-    let lastOut = 0;
-    for (let i = 0; i < len; i++) {
-      const white = Math.random() * 2 - 1;
-      lastOut = (lastOut + 0.045 * white) / 1.045;
-      data[i] = lastOut * 2.8;
+      // Soft limiter compressor prevents distortion while allowing clear mobile/laptop volume
+      const compressor = this.ctx.createDynamicsCompressor();
+      compressor.threshold.value = -10;
+      compressor.knee.value = 12;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.004;
+      compressor.release.value = 0.15;
+      compressor.connect(this.ctx.destination);
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.muted ? 0 : 0.85;
+      this.masterGain.connect(compressor);
+
+      // Build 2s White Noise (crisp steam/air/arc) & Pink-Brown Noise (warm low rumble/wind)
+      const sampleRate = this.ctx.sampleRate;
+      const len = sampleRate * 2;
+      this.whiteNoiseBuffer = this.ctx.createBuffer(1, len, sampleRate);
+      this.brownNoiseBuffer = this.ctx.createBuffer(1, len, sampleRate);
+
+      const wData = this.whiteNoiseBuffer.getChannelData(0);
+      const bData = this.brownNoiseBuffer.getChannelData(0);
+      let b0 = 0;
+      let b1 = 0;
+      let b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        wData[i] = white * 0.72;
+        // 3-pole pink-warm noise retains rich 150-900 Hz body audible on mobile speakers
+        b0 = 0.997 * b0 + white * 0.029;
+        b1 = 0.985 * b1 + white * 0.032;
+        b2 = 0.95 * b2 + white * 0.048;
+        bData[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + white * 0.08) * 1.45));
+      }
+
+      // Continuous airflow / boiler hiss / rolling wind bed
+      this.loopSource = this.ctx.createBufferSource();
+      this.loopSource.buffer = this.brownNoiseBuffer;
+      this.loopSource.loop = true;
+
+      this.loopFilter = this.ctx.createBiquadFilter();
+      this.loopFilter.type = 'lowpass';
+      this.loopFilter.frequency.value = 420;
+
+      this.loopGain = this.ctx.createGain();
+      this.loopGain.gain.value = 0.0;
+
+      this.loopSource.connect(this.loopFilter);
+      this.loopFilter.connect(this.loopGain);
+      this.loopGain.connect(this.masterGain);
+      this.loopSource.start();
+
+      // Continuous Dual-Oscillator Traction Bus (HSR VVVF Inverter / Diesel Engine)
+      this.toneOscA = this.ctx.createOscillator();
+      this.toneOscB = this.ctx.createOscillator();
+      this.toneOscA.type = 'triangle';
+      this.toneOscB.type = 'sine';
+      this.toneOscA.frequency.value = 135;
+      this.toneOscB.frequency.value = 270;
+
+      this.toneFilter = this.ctx.createBiquadFilter();
+      this.toneFilter.type = 'lowpass';
+      this.toneFilter.frequency.value = 950;
+
+      this.toneGain = this.ctx.createGain();
+      this.toneGain.gain.value = 0;
+
+      this.toneOscA.connect(this.toneFilter);
+      this.toneOscB.connect(this.toneFilter);
+      this.toneFilter.connect(this.toneGain);
+      this.toneGain.connect(this.masterGain);
+
+      this.lfoOsc = this.ctx.createOscillator();
+      this.lfoOsc.type = 'sine';
+      this.lfoOsc.frequency.value = 7;
+      this.lfoGain = this.ctx.createGain();
+      this.lfoGain.gain.value = 0;
+      this.lfoOsc.connect(this.lfoGain);
+      this.lfoGain.connect(this.toneGain.gain);
+
+      this.toneOscA.start();
+      this.toneOscB.start();
+      this.lfoOsc.start();
+
+      this.initialized = true;
     }
 
-    // Continuous rumble / airflow node
-    this.loopSource = this.ctx.createBufferSource();
-    this.loopSource.buffer = this.noiseBuffer;
-    this.loopSource.loop = true;
+    if (!this.ctx) return Promise.resolve(false);
 
-    this.loopFilter = this.ctx.createBiquadFilter();
-    this.loopFilter.type = 'lowpass';
-    this.loopFilter.frequency.value = 180;
+    // Trigger 1-sample silent impulse inside gesture to unlock iOS Safari WebAudio
+    try {
+      const dummyBuf = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+      const dummySrc = this.ctx.createBufferSource();
+      dummySrc.buffer = dummyBuf;
+      dummySrc.connect(this.ctx.destination);
+      dummySrc.start(0);
+    } catch {
+      // Non-fatal
+    }
 
-    this.loopGain = this.ctx.createGain();
-    this.loopGain.gain.value = 0.0;
+    if (this.ctx.state !== 'running') {
+      return this.ctx
+        .resume()
+        .then(() => {
+          this.notifyStatus();
+          return this.ctx?.state === 'running';
+        })
+        .catch(() => false);
+    }
 
-    this.loopSource.connect(this.loopFilter);
-    this.loopFilter.connect(this.loopGain);
-    this.loopGain.connect(this.masterGain);
-    this.loopSource.start();
+    this.notifyStatus();
+    return Promise.resolve(true);
+  }
 
-    // Fuxing IGBT inverter subtle harmonic tone
-    this.inverterOsc = this.ctx.createOscillator();
-    this.inverterOsc.type = 'triangle';
-    this.inverterOsc.frequency.value = 110;
-    this.inverterGain = this.ctx.createGain();
-    this.inverterGain.gain.value = 0;
-    this.inverterOsc.connect(this.inverterGain);
-    this.inverterGain.connect(this.masterGain);
-    this.inverterOsc.start();
-
-    this.initialized = true;
+  private withReadyAudio(fn: (ctx: AudioContext, masterGain: GainNode) => void): void {
+    void this.unlock().then((ready) => {
+      if (!ready || !this.ctx || !this.masterGain || this.muted) return;
+      fn(this.ctx, this.masterGain);
+    });
   }
 
   public setMuted(mute: boolean): void {
     this.muted = mute;
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.36, this.ctx.currentTime, 0.06);
+    if (!mute) {
+      void this.unlock();
     }
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.85, this.ctx.currentTime, 0.04);
+    }
+    this.notifyStatus();
   }
 
   public updateContinuous(
@@ -87,229 +206,262 @@ export class TrainAudioEngine {
     speedKmh: number,
     options: { fireboxOpen: boolean; gridPowered: boolean }
   ): void {
-    if (!this.initialized || !this.ctx || !this.loopGain || !this.loopFilter || !this.inverterGain || !this.inverterOsc) {
+    if (
+      !this.initialized ||
+      !this.ctx ||
+      this.ctx.state !== 'running' ||
+      !this.loopGain ||
+      !this.loopFilter ||
+      !this.toneGain ||
+      !this.toneOscA ||
+      !this.toneOscB ||
+      !this.toneFilter ||
+      !this.lfoOsc ||
+      !this.lfoGain
+    ) {
       return;
     }
+
     const now = this.ctx.currentTime;
 
     if (trainId === 'steam') {
-      // Firebox warm draft + speed wind
-      const fireAmb = options.fireboxOpen ? 0.14 : 0.04;
-      const speedAmb = Math.min(0.2, (speedKmh / 48) * 0.16);
-      this.loopFilter.frequency.setTargetAtTime(options.fireboxOpen ? 360 : 210, now, 0.1);
+      // Warm coal firebox draft & boiler valve simmer + speed wind rush
+      const fireAmb = options.fireboxOpen ? 0.24 : 0.12;
+      const speedAmb = Math.min(0.32, (speedKmh / 65) * 0.28);
+      this.loopFilter.frequency.setTargetAtTime(options.fireboxOpen ? 920 : 480 + speedKmh * 5, now, 0.1);
       this.loopGain.gain.setTargetAtTime(fireAmb + speedAmb, now, 0.1);
-      this.inverterGain.gain.setTargetAtTime(0, now, 0.05);
+      this.toneGain.gain.setTargetAtTime(0, now, 0.06);
+      this.lfoGain.gain.setTargetAtTime(0, now, 0.06);
     } else if (trainId === 'green') {
-      // Diesel idle rumble + rolling air
+      // Authentic China DF4D V16 diesel idle & chugging rumble (78Hz + 156Hz audible on laptop/mobile speakers)
       const norm = Math.min(1, speedKmh / 120);
-      this.loopFilter.frequency.setTargetAtTime(110 + norm * 320, now, 0.12);
-      this.loopGain.gain.setTargetAtTime(0.08 + norm * 0.24, now, 0.12);
-      // Subtle low diesel cylinder pulse on oscillator
-      this.inverterOsc.type = 'sawtooth';
-      this.inverterOsc.frequency.setTargetAtTime(28 + norm * 42, now, 0.15);
-      this.inverterGain.gain.setTargetAtTime(0.05 + norm * 0.05, now, 0.15);
-    } else {
-      // Fuxing CR400AF aerodynamic whoosh + smooth traction inverter whine at low-mid acceleration
-      const norm = Math.min(1, speedKmh / 350);
-      this.loopFilter.frequency.setTargetAtTime(260 + norm * 920, now, 0.12);
-      this.loopGain.gain.setTargetAtTime(norm * 0.24, now, 0.12);
+      this.loopFilter.frequency.setTargetAtTime(340 + norm * 750, now, 0.12);
+      this.loopGain.gain.setTargetAtTime(0.16 + norm * 0.28, now, 0.12);
 
-      this.inverterOsc.type = 'sine';
-      if (options.gridPowered && speedKmh > 1 && speedKmh < 160) {
-        const freq = 140 + (speedKmh / 160) * 340;
-        this.inverterOsc.frequency.setTargetAtTime(freq, now, 0.08);
-        this.inverterGain.gain.setTargetAtTime(0.055, now, 0.08);
+      this.toneOscA.type = 'sawtooth';
+      this.toneOscB.type = 'triangle';
+      this.toneOscA.frequency.setTargetAtTime(72 + norm * 52, now, 0.14);
+      this.toneOscB.frequency.setTargetAtTime(144 + norm * 104, now, 0.14);
+      this.toneFilter.frequency.setTargetAtTime(320 + norm * 480, now, 0.12);
+      this.toneGain.gain.setTargetAtTime(0.08 + norm * 0.07, now, 0.14);
+
+      this.lfoOsc.frequency.setTargetAtTime(5.8 + norm * 11.5, now, 0.12);
+      this.lfoGain.gain.setTargetAtTime(0.035 + norm * 0.035, now, 0.12);
+    } else {
+      // High-speed electric trainset: quiet transformer idle hum + iconic IGBT VVVF inverter chord sweep + wind rush
+      const norm = Math.min(1, speedKmh / 350);
+      const idleAir = options.gridPowered ? 0.07 : 0.025;
+      this.loopFilter.frequency.setTargetAtTime(420 + norm * 1650, now, 0.12);
+      this.loopGain.gain.setTargetAtTime(idleAir + norm * 0.34, now, 0.12);
+
+      this.toneOscA.type = 'triangle';
+      this.toneOscB.type = 'sine';
+      this.lfoGain.gain.setTargetAtTime(0, now, 0.06);
+
+      if (options.gridPowered && speedKmh < 1.5) {
+        // Subtle 130Hz stationary transformer & pantograph cooling blower hum
+        this.toneOscA.frequency.setTargetAtTime(132, now, 0.12);
+        this.toneOscB.frequency.setTargetAtTime(264, now, 0.12);
+        this.toneFilter.frequency.setTargetAtTime(520, now, 0.12);
+        this.toneGain.gain.setTargetAtTime(0.035, now, 0.12);
+      } else if (options.gridPowered && speedKmh >= 1.5 && speedKmh < 185) {
+        // Distinct HSR VVVF traction inverter rising pitch harmonic
+        const baseFreq = 190 + (speedKmh / 185) * 440;
+        this.toneOscA.frequency.setTargetAtTime(baseFreq, now, 0.08);
+        this.toneOscB.frequency.setTargetAtTime(baseFreq * 1.498, now, 0.08);
+        this.toneFilter.frequency.setTargetAtTime(1800, now, 0.08);
+        this.toneGain.gain.setTargetAtTime(0.072, now, 0.08);
       } else {
-        this.inverterGain.gain.setTargetAtTime(0, now, 0.12);
+        this.toneGain.gain.setTargetAtTime(0, now, 0.15);
       }
     }
   }
 
   public playSteamChuff(intensity = 1): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    this.withReadyAudio((ctx, masterGain) => {
+      if (!this.whiteNoiseBuffer) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(620, now);
-    filter.frequency.exponentialRampToValueAtTime(280, now + 0.15);
-    filter.Q.value = 1.4;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(920, now);
+      filter.frequency.exponentialRampToValueAtTime(340, now + 0.16);
+      filter.Q.value = 1.1;
 
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.28 * intensity, now + 0.018);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.42 * intensity, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
 
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.masterGain);
-    src.start(now, Math.random() * 1.2, 0.2);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(masterGain);
+      src.start(now, Math.random() * 1.1, 0.22);
+    });
   }
 
-  public playRailJointClack(): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
-    // Authentic "况且—况且" double axle click-clack
-    [0, 0.11].forEach((delay, idx) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(idx === 0 ? 155 : 132, now + delay);
-      osc.frequency.exponentialRampToValueAtTime(52, now + delay + 0.065);
+  public playRailJointClack(speedScale = 1): void {
+    this.withReadyAudio((ctx, masterGain) => {
+      const now = ctx.currentTime;
+      const delay2 = Math.max(0.045, 0.12 / Math.max(0.6, speedScale));
+      // Authentic "况且—况且" double bogie rail-joint click-clack
+      [0, delay2].forEach((delay, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(idx === 0 ? 210 : 175, now + delay);
+        osc.frequency.exponentialRampToValueAtTime(72, now + delay + 0.07);
 
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.22, now + delay);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.08);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.32, now + delay);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.09);
 
-      osc.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(now + delay);
-      osc.stop(now + delay + 0.09);
+        osc.connect(gain);
+        gain.connect(masterGain);
+        osc.start(now + delay);
+        osc.stop(now + delay + 0.1);
+      });
     });
   }
 
   public playWhistle(trainId: TrainId): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
+    this.withReadyAudio((ctx, masterGain) => {
+      const now = ctx.currentTime;
+      const freqs =
+        trainId === 'steam'
+          ? [493.88, 622.25, 739.99] // Warm multi-chime brass steam whistle
+          : trainId === 'green'
+            ? [329.63, 415.3] // Classic Chinese DF4 twin air horn
+            : [440.0, 554.37, 659.25]; // Bright modern CR400 dual-chord EMU horn
 
-    const freqs =
-      trainId === 'steam'
-        ? [523.25, 659.25, 783.99] // Warm multi-chime brass steam whistle
-        : trainId === 'green'
-          ? [311.13, 392.0] // Classic Chinese DF4 twin air horn
-          : [440.0, 554.37]; // Clean modern Fuxing EMU horn
+      const duration = trainId === 'steam' ? 1.15 : 0.9;
 
-    const duration = trainId === 'steam' ? 1.15 : 0.95;
+      freqs.forEach((f) => {
+        const osc = ctx.createOscillator();
+        osc.type = trainId === 'fuxing' ? 'sawtooth' : 'sawtooth';
+        osc.frequency.setValueAtTime(f * 0.985, now);
+        osc.frequency.linearRampToValueAtTime(f, now + 0.07);
 
-    freqs.forEach((f) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      osc.type = trainId === 'fuxing' ? 'triangle' : 'sawtooth';
-      osc.frequency.setValueAtTime(f * 0.97, now);
-      osc.frequency.linearRampToValueAtTime(f, now + 0.09);
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = trainId === 'fuxing' ? 2100 : 1650;
 
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = trainId === 'fuxing' ? 1600 : 1250;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.24, now + 0.045);
+        gain.gain.setValueAtTime(0.22, now + duration - 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.16, now + 0.06);
-      gain.gain.setValueAtTime(0.15, now + duration - 0.18);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-
-      osc.connect(filter);
-      filter.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(now);
-      osc.stop(now + duration + 0.03);
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(masterGain);
+        osc.start(now);
+        osc.stop(now + duration + 0.04);
+      });
     });
   }
 
   public playSteamVent(): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    this.withReadyAudio((ctx, masterGain) => {
+      if (!this.whiteNoiseBuffer) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'highpass';
-    filter.frequency.value = 1100;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(2200, now);
+      filter.frequency.exponentialRampToValueAtTime(950, now + 0.9);
+      filter.Q.value = 0.65;
 
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.32, now + 0.04);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.5, now + 0.035);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
 
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.masterGain);
-    src.start(now, 0, 1.0);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(masterGain);
+      src.start(now, 0, 1.0);
+    });
   }
 
   public playDoorSound(opening: boolean): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
-
-    // Gentle friendly chime + mechanical slide
-    const notes = opening ? [659.25, 880] : [880, 587.33];
-    notes.forEach((f, i) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(f, now + i * 0.11);
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.001, now + i * 0.11);
-      gain.gain.linearRampToValueAtTime(0.14, now + i * 0.11 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.24);
-      osc.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(now + i * 0.11);
-      osc.stop(now + i * 0.11 + 0.26);
+    this.withReadyAudio((ctx, masterGain) => {
+      const now = ctx.currentTime;
+      const notes = opening ? [659.25, 880] : [880, 587.33];
+      notes.forEach((f, i) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, now + i * 0.11);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.001, now + i * 0.11);
+        gain.gain.linearRampToValueAtTime(0.24, now + i * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.25);
+        osc.connect(gain);
+        gain.connect(masterGain);
+        osc.start(now + i * 0.11);
+        osc.stop(now + i * 0.11 + 0.27);
+      });
     });
   }
 
   public playElectricArc(): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
-    const now = this.ctx.currentTime;
+    this.withReadyAudio((ctx, masterGain) => {
+      if (!this.whiteNoiseBuffer) return;
+      const now = ctx.currentTime;
 
-    // Sharp electric zap click + brief 100Hz hum
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 3400;
-    filter.Q.value = 2.5;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 3200;
+      filter.Q.value = 2.0;
 
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.42, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
 
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.masterGain);
-    src.start(now, Math.random(), 0.2);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(masterGain);
+      src.start(now, Math.random(), 0.22);
 
-    const buzz = this.ctx.createOscillator();
-    buzz.type = 'sawtooth';
-    buzz.frequency.value = 100;
-    const bGain = this.ctx.createGain();
-    bGain.gain.setValueAtTime(0.08, now);
-    bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-    buzz.connect(bGain);
-    bGain.connect(this.masterGain);
-    buzz.start(now);
-    buzz.stop(now + 0.28);
+      const buzz = ctx.createOscillator();
+      buzz.type = 'sawtooth';
+      buzz.frequency.value = 120;
+      const bGain = ctx.createGain();
+      bGain.gain.setValueAtTime(0.14, now);
+      bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      buzz.connect(bGain);
+      bGain.connect(masterGain);
+      buzz.start(now);
+      buzz.stop(now + 0.28);
+    });
   }
 
   public playCoalStoke(): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    this.withReadyAudio((ctx, masterGain) => {
+      if (!this.whiteNoiseBuffer) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 1400;
-    filter.Q.value = 0.8;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1450;
+      filter.Q.value = 0.85;
 
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.36, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
 
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.masterGain);
-    src.start(now, 0.2, 0.38);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(masterGain);
+      src.start(now, 0.2, 0.38);
+    });
   }
 }

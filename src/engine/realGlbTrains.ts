@@ -9,6 +9,7 @@ import {
 import type { TrainAudioEngine } from './audioEngine';
 import type { ParticleSystem } from './particles';
 import { loadPhotoMap, loadScannedPBR } from './realAssets';
+import { createLedDisplayTexture, createPressureGaugeTexture } from './textures';
 import { tagInteractive, type TrainBuilderResult, type TrainUpdateContext } from './trains/types';
 
 const gltfLoader = new GLTFLoader();
@@ -50,6 +51,7 @@ interface NormalizeOptions {
   hideMaterialPatterns?: RegExp[];
   cutawayNamePatterns?: RegExp[];
   cutawayMaterialPatterns?: RegExp[];
+  cutawayAllOpaque?: boolean;
   enhanceDF4DPBR?: boolean;
   defaultAction: string;
   defaultLabel: string;
@@ -74,7 +76,7 @@ function mountNormalizedCar(parent: THREE.Group, opts: NormalizeOptions): void {
       const namedNodes = new Map<string, THREE.Object3D>();
       const cutawayMaterials: THREE.MeshStandardMaterial[] = [];
       const cutawayMatMap = new Map<THREE.Material, THREE.MeshStandardMaterial>();
-      const df4dEnhancedMap = new Map<THREE.Material, THREE.Material>();
+      const df4dEnhancedMap = new Map<THREE.Material, THREE.MeshStandardMaterial>();
 
       // Pass 1: Strip baked tracks / SketchUp wireframe lines, enhance PBR, clone cutaway materials
       root.traverse((obj) => {
@@ -119,40 +121,56 @@ function mountNormalizedCar(parent: THREE.Group, opts: NormalizeOptions): void {
           const newMats = mats.map((m) => {
             if (!m) return m;
 
-            // Upgrade DF4D SketchUp flat materials with real metallic normal/roughness & dark gunmetal bogies!
-            if (opts.enhanceDF4DPBR && df4dMetalPBR && (m as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+            const stdMat = m as THREE.MeshStandardMaterial;
+            const matMatches = opts.cutawayMaterialPatterns?.some((re) => re.test(m.name || '')) ?? false;
+            const shouldCutaway =
+              (isCutaway || matMatches || Boolean(opts.cutawayAllOpaque)) && stdMat.isMeshStandardMaterial;
+
+            // Upgrade DF4D SketchUp flat materials with real metallic normal/roughness & dark gunmetal bogies
+            if (opts.enhanceDF4DPBR && df4dMetalPBR && stdMat.isMeshStandardMaterial) {
               let upgraded = df4dEnhancedMap.get(m);
               if (!upgraded) {
-                const sm = (m as THREE.MeshStandardMaterial).clone();
+                const sm = stdMat.clone();
                 const col = sm.color;
-                // Detect bright pale-grey / cyan-tinted SketchUp chassis/bogie materials and ground them to dark forged steel
-                const isPaleNeutral =
-                  Math.abs(col.r - col.g) < 0.08 &&
-                  Math.abs(col.g - col.b) < 0.08 &&
-                  col.r > 0.35 &&
-                  col.r < 0.78;
-                const isCyanArtifact = col.b > col.r + 0.12 && col.g > col.r + 0.1;
-                if (isCyanArtifact || isPaleNeutral) {
-                  sm.color.setHex(0x3a4048);
-                  sm.metalness = 0.72;
-                  sm.roughness = 0.44;
+                const isGlass = sm.name === 'PaletteMaterial002' || sm.transparent;
+                if (isGlass) {
+                  sm.transparent = true;
+                  sm.opacity = 0.24;
+                  sm.roughness = 0.08;
+                  sm.metalness = 0.15;
                 } else {
-                  sm.metalness = Math.max(sm.metalness, 0.24);
-                  sm.roughness = Math.min(sm.roughness, 0.42);
+                  const isPaleNeutral =
+                    Math.abs(col.r - col.g) < 0.08 &&
+                    Math.abs(col.g - col.b) < 0.08 &&
+                    col.r > 0.35 &&
+                    col.r < 0.78;
+                  const isCyanArtifact = col.b > col.r + 0.12 && col.g > col.r + 0.1;
+                  if (isCyanArtifact || isPaleNeutral) {
+                    sm.color.setHex(0x3a4048);
+                    sm.metalness = 0.72;
+                    sm.roughness = 0.44;
+                  } else {
+                    sm.metalness = Math.max(sm.metalness, 0.24);
+                    sm.roughness = Math.min(sm.roughness, 0.42);
+                  }
+                  sm.normalMap = df4dMetalPBR.normalMap;
+                  sm.normalScale = new THREE.Vector2(0.18, 0.18);
+                  if (shouldCutaway) {
+                    sm.transparent = true;
+                    sm.opacity = 1.0;
+                    cutawayMaterials.push(sm);
+                  }
                 }
-                sm.normalMap = df4dMetalPBR.normalMap;
-                sm.normalScale = new THREE.Vector2(0.18, 0.18);
                 df4dEnhancedMap.set(m, sm);
                 upgraded = sm;
               }
               return upgraded;
             }
 
-            const matMatches = opts.cutawayMaterialPatterns?.some((re) => re.test(m.name || '')) ?? false;
-            if ((isCutaway || matMatches) && (m as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+            if (shouldCutaway) {
               let cloned = cutawayMatMap.get(m);
               if (!cloned) {
-                cloned = (m as THREE.MeshStandardMaterial).clone();
+                cloned = stdMat.clone();
                 cloned.transparent = true;
                 cloned.opacity = 1.0;
                 cutawayMatMap.set(m, cloned);
@@ -247,7 +265,198 @@ function mountNormalizedCar(parent: THREE.Group, opts: NormalizeOptions): void {
 }
 
 // =========================================================================
-// TRAIN 1: 5-CAR MAINLINE STEAM EXPRESS (BR 01 118 + 4 HERITAGE COACHES, ~116m!)
+// SHARED REALISTIC HARDWARE OVERLAYS:
+// 1. Visible Luminous Headlight Lenses + Additive Forward Beam Cones
+// 2. Articulated Platform-Side Sliding / Bi-Fold Boarding Doors + Steps
+// =========================================================================
+interface HeadlightRig {
+  update: (on: boolean) => void;
+}
+
+function createVisibleHeadlightRig(
+  parent: THREE.Group,
+  colorHex: number,
+  lamps: Array<{ x: number; y: number; z: number; radius: number; hasCone?: boolean }>,
+  spotPos: [number, number, number],
+  spotTarget: [number, number, number]
+): HeadlightRig {
+  const spot = new THREE.SpotLight(colorHex, 24, 72, Math.PI / 5.5, 0.45, 1.0);
+  spot.position.set(...spotPos);
+  spot.target.position.set(...spotTarget);
+  parent.add(spot, spot.target);
+
+  const lensMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    emissive: colorHex,
+    emissiveIntensity: 3.6,
+    roughness: 0.1,
+    metalness: 0.1,
+  });
+
+  const coneMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    transparent: true,
+    opacity: 0.16,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+
+  const coneGeo = new THREE.ConeGeometry(1.55, 14.0, 20, 1, true);
+  coneGeo.rotateZ(Math.PI / 2); // Tip at +X? Wait: Cone apex is +Y, rotateZ(PI/2) puts apex at -X, base at +X!
+  coneGeo.translate(7.0, 0, 0);
+
+  const visualMeshes: THREE.Object3D[] = [];
+  for (const lamp of lamps) {
+    const lens = new THREE.Mesh(new THREE.SphereGeometry(lamp.radius, 12, 12), lensMat);
+    lens.scale.set(0.35, 1, 1);
+    lens.position.set(lamp.x, lamp.y, lamp.z);
+    tagInteractive(lens, 'headlight', '开关车头大灯');
+    parent.add(lens);
+    visualMeshes.push(lens);
+
+    if (lamp.hasCone) {
+      const cone = new THREE.Mesh(coneGeo, coneMat);
+      cone.position.set(lamp.x + 0.04, lamp.y, lamp.z);
+      parent.add(cone);
+      visualMeshes.push(cone);
+    }
+  }
+
+  return {
+    update: (on: boolean) => {
+      spot.intensity = on ? 24 : 0;
+      lensMat.emissiveIntensity = on ? 3.8 : 0.0;
+      lensMat.color.setHex(on ? 0xffffff : 0x333842);
+      coneMat.opacity = on ? 0.17 : 0;
+      for (const m of visualMeshes) {
+        if (m instanceof THREE.Mesh && m.geometry === coneGeo) {
+          m.visible = on;
+        }
+      }
+    },
+  };
+}
+
+interface BoardingDoorRig {
+  update: (openFraction: number) => void;
+}
+
+function createCoachBoardingDoors(
+  parent: THREE.Group,
+  style: 'plug' | 'hinged',
+  doorSpots: Array<{ x: number; z: number }>,
+  bodyHex: number,
+  stripeHex: number
+): BoardingDoorRig {
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x20262e, metalness: 0.72, roughness: 0.32 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: bodyHex, metalness: 0.35, roughness: 0.35 });
+  const stripeMat = new THREE.MeshStandardMaterial({ color: stripeHex, metalness: 0.2, roughness: 0.4 });
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0x162434,
+    metalness: 0.55,
+    roughness: 0.12,
+    transparent: true,
+    opacity: 0.72,
+  });
+  const stepMat = new THREE.MeshStandardMaterial({ color: 0xcbd2da, metalness: 0.78, roughness: 0.28 });
+  const warnStepMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.5 });
+  const indicatorMat = new THREE.MeshStandardMaterial({
+    color: 0x22c55e,
+    emissive: 0x22c55e,
+    emissiveIntensity: 1.8,
+  });
+  const voidMat = new THREE.MeshStandardMaterial({
+    color: 0x3b2a18,
+    emissive: 0xffcf82,
+    emissiveIntensity: 0.92,
+    roughness: 0.85,
+  });
+
+  const entries: Array<{
+    style: 'plug' | 'hinged';
+    leftPivot: THREE.Group;
+    rightPivot: THREE.Group;
+    stepPlate: THREE.Mesh;
+  }> = [];
+
+  for (const spot of doorSpots) {
+    const g = new THREE.Group();
+    g.position.set(spot.x, 1.38, spot.z);
+    parent.add(g);
+
+    // Warm illuminated vestibule entrance recess proud of carriage wall so opening the door reveals a bright lit entry!
+    const recess = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.98, 0.025), voidMat);
+    recess.position.set(0, 1.0, 0.015);
+    g.add(recess);
+
+    // Outer metallic doorway surround frame
+    const header = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.12, 0.09), frameMat);
+    header.position.set(0, 2.05, -0.02);
+    const leftPost = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.04, 0.07), frameMat);
+    leftPost.position.set(-0.62, 1.02, -0.015);
+    const rightPost = leftPost.clone();
+    rightPost.position.x = 0.62;
+    const led = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.04), indicatorMat);
+    led.position.set(0, 2.05, -0.065);
+    g.add(header, leftPost, rightPost, led);
+
+    // Sliding / hinged leaves
+    const buildLeaf = (dir: -1 | 1) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(dir * 0.55, 0, -0.025);
+      const panel = new THREE.Mesh(new THREE.BoxGeometry(0.55, 1.96, 0.045), leafMat);
+      panel.position.set(-dir * 0.275, 0.99, 0);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.16, 0.052), stripeMat);
+      band.position.set(-dir * 0.275, 0.72, 0);
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.64, 0.056), glassMat);
+      win.position.set(-dir * 0.275, 1.42, 0);
+      tagInteractive(panel, 'door', '开关乘客上下车车门');
+      pivot.add(panel, band, win);
+      g.add(pivot);
+      return pivot;
+    };
+
+    const leftPivot = buildLeaf(-1);
+    const rightPivot = buildLeaf(1);
+
+    // Retractable gap-bridging footboard step aligned cleanly onto Platform 1 coping (-Z)
+    const stepPlate = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.05, 0.36), stepMat);
+    stepPlate.position.set(0, -0.02, -0.14);
+    const yellowEdge = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.055, 0.06), warnStepMat);
+    yellowEdge.position.set(0, 0, -0.16);
+    stepPlate.add(yellowEdge);
+    g.add(stepPlate);
+
+    entries.push({ style, leftPivot, rightPivot, stepPlate });
+  }
+
+  return {
+    update: (openFraction: number) => {
+      const open = Math.max(0, Math.min(1, openFraction));
+      indicatorMat.color.setHex(open > 0.35 ? 0x22c55e : 0xef4444);
+      indicatorMat.emissive.setHex(open > 0.35 ? 0x22c55e : 0xef4444);
+
+      for (const e of entries) {
+        if (e.style === 'plug') {
+          // Electric plug doors slide smoothly outward (-0.08m along Z) and part horizontally (±0.54m)
+          e.leftPivot.position.x = -0.55 - open * 0.54;
+          e.rightPivot.position.x = 0.55 + open * 0.54;
+          e.leftPivot.position.z = -0.025 - open * 0.075;
+          e.rightPivot.position.z = -0.025 - open * 0.075;
+        } else {
+          // Classic hinged coach doors swing outward 84 degrees over the platform!
+          e.leftPivot.rotation.y = open * 1.46;
+          e.rightPivot.rotation.y = -open * 1.46;
+        }
+        e.stepPlate.position.z = -0.04 - open * 0.28;
+      }
+    },
+  };
+}
+
+// =========================================================================
+// TRAIN 1: 5-CAR MAINLINE STEAM EXPRESS (BR 01 118 + 4 HERITAGE COACHES, ~116m)
 // =========================================================================
 export function buildRealSteamTrain(): TrainBuilderResult {
   const group = new THREE.Group();
@@ -261,14 +470,14 @@ export function buildRealSteamTrain(): TrainBuilderResult {
     flip180: false,
     hideNamePatterns: [/holzschiene/i, /schienestange/i, /schienverbindung/i, /booooooden/i, /boden/i],
     hideMaterialPatterns: [/^holzschiene$/i, /^eisen$/i, /^boden$/i],
-    cutawayNamePatterns: [/haus/i],
+    cutawayNamePatterns: [/haus/i, /kessel/i, /kohletender/i],
     cutawayMaterialPatterns: [/^haus$/i],
     defaultAction: 'wheels',
     defaultLabel: 'BR 01 重型蒸汽机车与红轮连杆',
     onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
   });
 
-  // 4 Full-Length Dark-Green Heritage Passenger Coaches trailing behind the tender!
+  // 4 Full-Length Dark-Green Heritage Passenger Coaches trailing behind the tender
   const coachPitch = 23.25;
   for (let i = 0; i < 4; i++) {
     const cx = -10.8 - i * coachPitch;
@@ -277,55 +486,118 @@ export function buildRealSteamTrain(): TrainBuilderResult {
       targetLengthM: 23.0,
       centerX: cx,
       flip180: false,
-      cutawayNamePatterns: [/^Main Body/i, /^Ceiling/i, /^Roof/i],
+      cutawayNamePatterns: [/^(Main[_ ]Body|Ceiling|Roof|Partition|Toilet)/i],
       defaultAction: 'cabin',
       defaultLabel: `蒸汽列车第 ${i + 1} 节长途客车厢`,
       onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
     });
 
     if (i < 2) {
-      const cLight = new THREE.PointLight(0xffdfa0, 3.8, 16, 1.4);
-      cLight.position.set(cx, 3.0, 0);
-      group.add(cLight);
+      const cLight = new THREE.PointLight(0xffdfa0, 2.2, 16, 1.8);
+      cLight.position.set(cx + 3.5, 3.3, 0);
+      const cLight2 = new THREE.PointLight(0xffdfa0, 2.2, 16, 1.8);
+      cLight2.position.set(cx - 4.5, 3.3, 0);
+      group.add(cLight, cLight2);
     }
   }
 
-  // Real Photographic Blazing Anthracite Coal Firebox mounted inside BR 01's cab (x = +10.15)
+  // Real Hinged Boarding Doors on Steam Coach 1 & Coach 2 facing Platform 1 (-Z)
+  const doorRig = createCoachBoardingDoors(
+    group,
+    'hinged',
+    [
+      { x: -1.1, z: -1.43 },
+      { x: -19.8, z: -1.43 },
+      { x: -24.35, z: -1.43 },
+    ],
+    0x184229,
+    0xd4b458
+  );
+
+  // Real Photographic Blazing Anthracite Coal Firebox + Cast-Iron Door + Brass Gauges at BR 01's Boiler Backhead (x = 12.1)
   const coalPhoto = loadPhotoMap('coal_fire.jpg', 1, 1);
   const coalBedMat = new THREE.MeshStandardMaterial({
     map: coalPhoto,
     emissiveMap: coalPhoto,
     emissive: 0xff7a22,
-    emissiveIntensity: 3.5,
+    emissiveIntensity: 3.6,
     roughness: 0.7,
   });
 
   const fireboxGroup = new THREE.Group();
-  fireboxGroup.position.set(10.15, 2.25, 0);
+  fireboxGroup.position.set(11.95, 2.52, 0);
   group.add(fireboxGroup);
 
-  const fireBed = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.56, 0.92), coalBedMat);
+  const backheadPlate = new THREE.Mesh(
+    new THREE.BoxGeometry(0.16, 1.32, 1.48),
+    new THREE.MeshStandardMaterial({ color: 0x202327, metalness: 0.78, roughness: 0.45 })
+  );
+  backheadPlate.position.set(0.18, 0.14, 0);
+  fireboxGroup.add(backheadPlate);
+
+  const fireBed = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.42, 0.7), coalBedMat);
   tagInteractive(fireBed, 'stoke', '往炉膛加煤');
   fireboxGroup.add(fireBed);
 
-  const fireLight = new THREE.PointLight(0xff6a14, 10, 8, 1.4);
-  fireLight.position.set(-0.55, 0.2, 0);
+  // Hinged cast-iron furnace door swinging open to reveal burning coal
+  const doorPivot = new THREE.Group();
+  doorPivot.position.set(-0.08, 0, -0.36);
+  const ironDoor = new THREE.Mesh(
+    new THREE.BoxGeometry(0.05, 0.45, 0.72),
+    new THREE.MeshStandardMaterial({ color: 0x352e2b, metalness: 0.85, roughness: 0.38 })
+  );
+  ironDoor.position.z = 0.36;
+  tagInteractive(ironDoor, 'firebox', '开关铁炉门看燃烧煤炭');
+  doorPivot.add(ironDoor);
+  fireboxGroup.add(doorPivot);
+
+  // Brass Steam Pressure Gauges + Red Regulator Handle directly above firebox
+  const gaugeTex = createPressureGaugeTexture();
+  const gaugeMat = new THREE.MeshStandardMaterial({ map: gaugeTex, emissive: 0xfff0d0, emissiveMap: gaugeTex, emissiveIntensity: 0.35 });
+  for (const gz of [-0.36, 0.36]) {
+    const bezel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.12, 0.04, 16).rotateZ(Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xb48332, metalness: 0.85, roughness: 0.25 })
+    );
+    bezel.position.set(0.06, 0.48, gz);
+    const dial = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 0.045, 16).rotateZ(Math.PI / 2), gaugeMat);
+    dial.position.set(0.05, 0.48, gz);
+    fireboxGroup.add(bezel, dial);
+  }
+  const regulator = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.02, 0.02, 0.38, 8),
+    new THREE.MeshStandardMaterial({ color: 0xb91c1c, metalness: 0.4, roughness: 0.35 })
+  );
+  regulator.position.set(0.02, 0.46, 0);
+  regulator.rotation.z = 0.35;
+  fireboxGroup.add(regulator);
+
+  const fireLight = new THREE.PointLight(0xff7218, 14, 8, 1.3);
+  fireLight.position.set(-0.6, 0.25, 0);
   fireboxGroup.add(fireLight);
 
-  const headSpot = new THREE.SpotLight(0xffd788, 14, 52, Math.PI / 6, 0.5, 1.1);
-  headSpot.position.set(24.7, 2.1, 0);
-  headSpot.target.position.set(42, 0.2, 0);
-  group.add(headSpot, headSpot.target);
+  // Visible Front Lanterns + Beam Cones
+  const headlightRig = createVisibleHeadlightRig(
+    group,
+    0xffd584,
+    [
+      { x: 24.42, y: 1.54, z: -0.96, radius: 0.17, hasCone: true },
+      { x: 24.42, y: 1.54, z: 0.96, radius: 0.17, hasCone: true },
+      { x: 24.1, y: 3.85, z: 0, radius: 0.15, hasCone: false },
+    ],
+    [24.6, 2.2, 0],
+    [44, 0.2, 0]
+  );
 
   const invisibleMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
   const stackZone = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 1.8, 8), invisibleMat);
   stackZone.position.set(21.3, 4.4, 0);
   tagInteractive(stackZone, 'vent', '烟囱与汽缸释放高压蒸汽');
   const cabZone = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.4, 2.8), invisibleMat);
-  cabZone.position.set(10.1, 2.8, 0);
-  tagInteractive(cabZone, 'firebox', '打开火膛看红炭燃烧');
+  cabZone.position.set(11.4, 2.8, 0);
+  tagInteractive(cabZone, 'cab', '进入蒸汽机车驾驶室看炉膛');
   const coalZone = new THREE.Mesh(new THREE.BoxGeometry(5.5, 1.6, 2.4), invisibleMat);
-  coalZone.position.set(5.0, 3.2, 0);
+  coalZone.position.set(5.5, 3.2, 0);
   tagInteractive(coalZone, 'stoke', '点击煤水车给炉膛添煤');
   group.add(stackZone, cabZone, coalZone);
 
@@ -357,18 +629,18 @@ export function buildRealSteamTrain(): TrainBuilderResult {
     {
       id: 'steam-firebox',
       trainId: 'steam',
-      label: '驾驶室烧煤火膛',
-      description: '透视驾驶室看红炭燃烧',
-      localPosition: [10.1, 2.55, -1.1],
-      actionKey: 'firebox',
+      label: '进入驾驶室看炉膛',
+      description: '进入驾驶室查看红炭燃烧与压力表',
+      localPosition: [11.4, 2.65, -1.1],
+      actionKey: 'cab',
     },
     {
-      id: 'steam-cabin',
+      id: 'steam-door',
       trainId: 'steam',
-      label: '复古长途客车厢',
-      description: '透视查看 4 节客车厢内部座椅',
-      localPosition: [-10.8, 2.55, -1.35],
-      actionKey: 'cabin',
+      label: '开关客车车门',
+      description: '开关绿皮复古客车踏板折叠车门',
+      localPosition: [-1.1, 2.4, -1.55],
+      actionKey: 'door',
     },
   ];
 
@@ -376,6 +648,9 @@ export function buildRealSteamTrain(): TrainBuilderResult {
   let chuffDistAccum = 0;
   let idleSmokeTimer = 0;
   let emberTimer = 0;
+  let lastJointBucket = 0;
+  let doorAnim = 1;
+  let fireboxDoorAnim = 1;
 
   const triggerActionEffect = (
     action: string,
@@ -397,15 +672,21 @@ export function buildRealSteamTrain(): TrainBuilderResult {
       audio.playCoalStoke();
       for (let i = 0; i < 18; i++) {
         particles.spawnEmber(
-          new THREE.Vector3(10.1, 2.35, (Math.random() - 0.5) * 0.5),
-          new THREE.Vector3(-0.3, 0.8 + Math.random() * 1.2, (Math.random() - 0.5) * 0.6)
+          new THREE.Vector3(11.75, 2.5, (Math.random() - 0.5) * 0.5),
+          new THREE.Vector3(-0.35, 0.8 + Math.random() * 1.2, (Math.random() - 0.5) * 0.6)
         );
       }
     }
   };
 
   const update = (ctx: TrainUpdateContext) => {
-    const { dt, timeS, speedMs, state, particles, audio } = ctx;
+    const { dt, timeS, speedMs, travelDistM, state, particles, audio } = ctx;
+
+    const jointBucket = Math.floor(travelDistM / 25);
+    if (jointBucket !== lastJointBucket) {
+      lastJointBucket = jointBucket;
+      if (speedMs > 1.2) audio.playRailJointClack(speedMs / 20);
+    }
 
     if (speedMs > 0.25) {
       chuffDistAccum += speedMs * dt;
@@ -452,57 +733,129 @@ export function buildRealSteamTrain(): TrainBuilderResult {
     }
 
     const flicker = 0.85 + Math.sin(timeS * 17) * 0.09 + Math.cos(timeS * 29) * 0.06;
-    coalBedMat.emissiveIntensity = (1.8 + state.coalLevel * 2.4) * flicker;
-    fireLight.intensity = state.fireboxOpen ? 10.5 * flicker * (0.65 + state.coalLevel * 0.6) : 2.2;
-    fireboxGroup.visible = state.fireboxOpen || state.cutawayMode;
+    coalBedMat.emissiveIntensity = (1.8 + state.coalLevel * 2.8) * flicker;
+    fireLight.intensity = state.fireboxOpen ? 14 * flicker * (0.65 + state.coalLevel * 0.6) : 1.5;
+
+    fireboxDoorAnim = THREE.MathUtils.lerp(fireboxDoorAnim, state.fireboxOpen ? 1 : 0, Math.min(1, dt * 8));
+    doorPivot.rotation.y = -fireboxDoorAnim * 1.85;
 
     if (state.fireboxOpen) {
       emberTimer += dt;
       if (emberTimer > 0.1) {
         emberTimer = 0;
         particles.spawnEmber(
-          new THREE.Vector3(10.1, 2.35, (Math.random() - 0.5) * 0.4),
+          new THREE.Vector3(11.75, 2.5, (Math.random() - 0.5) * 0.4),
           new THREE.Vector3(-0.35, 0.65 + Math.random() * 0.8, (Math.random() - 0.5) * 0.35)
         );
       }
     }
 
-    const cabOp = state.cutawayMode ? 0.16 : 1.0;
+    doorAnim = THREE.MathUtils.lerp(doorAnim, state.doorsOpen ? 1 : 0, Math.min(1, dt * 6));
+    doorRig.update(doorAnim);
+    headlightRig.update(state.headlightsOn);
+
+    const cabOp = state.cutawayMode ? 0.1 : 1.0;
     for (const m of cutawayMats) {
       m.opacity = THREE.MathUtils.lerp(m.opacity, cabOp, Math.min(1, dt * 8));
       m.depthWrite = m.opacity > 0.85;
     }
-
-    headSpot.intensity = state.headlightsOn ? 14 : 0;
   };
 
   const dispose = () => {
     coalPhoto.dispose();
+    gaugeTex.dispose();
   };
 
   return { group, hotspots, triggerActionEffect, update, dispose };
 }
 
 // =========================================================================
-// TRAIN 2: 6-CAR CHINESE GREEN EXPRESS (DF4D-0004 + 5 DARK-GREEN COACHES, ~138m!)
+// TRAIN 2: 6-CAR CHINESE GREEN EXPRESS (DF4D-0004 + 5 DARK-GREEN COACHES, ~138m)
 // =========================================================================
 export function buildRealGreenTrain(): TrainBuilderResult {
   const group = new THREE.Group();
   const cutawayMats: THREE.MeshStandardMaterial[] = [];
 
-  // Lead China DF4D-0004 Diesel Locomotive (enhanced with scanned metal PBR & dark steel bogies!)
+  // Lead China DF4D-0004 Diesel Locomotive (body fades on cutaway to expose V16 Engine & Cab!)
   mountNormalizedCar(group, {
     url: '/assets/models/df4d_loco.glb',
     targetLengthM: 21.1,
     centerX: 13.5,
     flip180: false,
     enhanceDF4DPBR: true,
+    cutawayAllOpaque: true,
     hideNamePatterns: [/skp_camera/i],
     defaultAction: 'engine',
     defaultLabel: '中国东风 DF4D-0004 柴油内燃机车',
+    onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
   });
 
-  // 5 Full-Length Dark-Green Passenger Coaches with Real Sculpted Interior Seats & Tables!
+  // Interior DF4D Driver Control Desk + Twin Gauges + V16 Diesel Engine Block visible inside / on cutaway
+  const df4dInterior = new THREE.Group();
+  group.add(df4dInterior);
+
+  const gaugeTex = createPressureGaugeTexture();
+  const df4dCabLight = new THREE.PointLight(0xffe6b3, 2.4, 8, 1.6);
+  df4dCabLight.position.set(22.3, 3.6, 0);
+  df4dInterior.add(df4dCabLight);
+
+  const deskGroup = new THREE.Group();
+  deskGroup.position.set(22.92, 2.55, 0);
+  const deskMat = new THREE.MeshStandardMaterial({ color: 0x36414d, metalness: 0.45, roughness: 0.55 });
+  const deskBase = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.56, 2.2), deskMat);
+  deskGroup.add(deskBase);
+
+  const hubCol = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.028, 0.036, 0.24, 10),
+    new THREE.MeshStandardMaterial({ color: 0x1e242b, metalness: 0.75, roughness: 0.35 })
+  );
+  hubCol.position.set(-0.22, 0.4, -0.52);
+  hubCol.rotation.z = Math.PI / 2 - 0.45;
+  const wheelRim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.16, 0.02, 10, 24).rotateY(Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x15181c, metalness: 0.7, roughness: 0.3 })
+  );
+  wheelRim.position.set(-0.32, 0.46, -0.52);
+  wheelRim.rotation.z = -0.45;
+  deskGroup.add(hubCol, wheelRim);
+
+  const dialMat = new THREE.MeshStandardMaterial({
+    map: gaugeTex,
+    emissive: 0xffe4a0,
+    emissiveMap: gaugeTex,
+    emissiveIntensity: 0.25,
+  });
+  for (const gz of [-0.66, -0.36, 0.35]) {
+    const bezel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.088, 0.088, 0.04, 16).rotateZ(Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0x1f242c, metalness: 0.7, roughness: 0.4 })
+    );
+    bezel.position.set(-0.14, 0.36, gz);
+    const gMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.045, 16).rotateZ(Math.PI / 2), dialMat);
+    gMesh.position.set(-0.15, 0.36, gz);
+    deskGroup.add(bezel, gMesh);
+  }
+  df4dInterior.add(deskGroup);
+
+  // V16 Diesel Engine + Alternator Block in center engine bay (x = 11.5..16.5)
+  const engineBlock = new THREE.Group();
+  engineBlock.position.set(13.8, 2.2, 0);
+  const blkMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.82, roughness: 0.32 });
+  const valveMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.7, roughness: 0.3 });
+  const blockCore = new THREE.Mesh(new THREE.BoxGeometry(4.6, 1.35, 1.4), blkMat);
+  engineBlock.add(blockCore);
+  for (let c = 0; c < 8; c++) {
+    const cx = -1.7 + c * 0.48;
+    for (const cz of [-0.42, 0.42]) {
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, 0.42), valveMat);
+      head.position.set(cx, 0.78, cz);
+      head.rotation.x = cz > 0 ? 0.38 : -0.38;
+      engineBlock.add(head);
+    }
+  }
+  df4dInterior.add(engineBlock);
+
+  // 5 Full-Length Dark-Green Passenger Coaches with Real Sculpted Interior Seats & Tables
   const coachPitch = 23.25;
   for (let i = 0; i < 5; i++) {
     const cx = -9.0 - i * coachPitch;
@@ -511,23 +864,48 @@ export function buildRealGreenTrain(): TrainBuilderResult {
       targetLengthM: 23.0,
       centerX: cx,
       flip180: false,
-      cutawayNamePatterns: [/^Main Body/i, /^Ceiling/i, /^Roof/i],
+      cutawayNamePatterns: [/^(Main[_ ]Body|Ceiling|Roof|Partition|Toilet)/i],
       defaultAction: 'cabin',
       defaultLabel: `第 ${i + 1} 节绿皮硬座客车厢`,
       onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
     });
 
     if (i < 3) {
-      const cLight = new THREE.PointLight(0xffe2a8, 4.2, 16, 1.4);
-      cLight.position.set(cx, 3.0, 0);
-      group.add(cLight);
+      const cLightA = new THREE.PointLight(0xffe2a8, 2.2, 16, 1.8);
+      cLightA.position.set(cx + 4.0, 3.3, 0);
+      const cLightB = new THREE.PointLight(0xffe2a8, 2.2, 16, 1.8);
+      cLightB.position.set(cx - 4.0, 3.3, 0);
+      group.add(cLightA, cLightB);
     }
   }
 
-  const headSpot = new THREE.SpotLight(0xffe9b5, 15, 56, Math.PI / 6, 0.5, 1.1);
-  headSpot.position.set(24.1, 2.4, 0);
-  headSpot.target.position.set(42, 0.2, 0);
-  group.add(headSpot, headSpot.target);
+  // Real Articulated Hinged Boarding Doors on Green Coach 1 & Coach 2 (facing Platform 1 -Z)
+  const doorRig = createCoachBoardingDoors(
+    group,
+    'hinged',
+    [
+      { x: 0.7, z: -1.43 },
+      { x: -18.0, z: -1.43 },
+      { x: -22.55, z: -1.43 },
+    ],
+    0x164a2c,
+    0xe0bd4a
+  );
+
+  // Visible DF4D Roof + Nose Headlights + Beam Cones
+  const headlightRig = createVisibleHeadlightRig(
+    group,
+    0xffe9b5,
+    [
+      { x: 23.58, y: 4.18, z: 0, radius: 0.19, hasCone: true },
+      { x: 23.98, y: 2.04, z: -0.92, radius: 0.11, hasCone: false },
+      { x: 23.98, y: 2.04, z: -1.16, radius: 0.11, hasCone: false },
+      { x: 23.98, y: 2.04, z: 0.92, radius: 0.11, hasCone: false },
+      { x: 23.98, y: 2.04, z: 1.16, radius: 0.11, hasCone: false },
+    ],
+    [24.1, 2.4, 0],
+    [45, 0.2, 0]
+  );
 
   const hotspots: HotspotDefinition[] = [
     {
@@ -541,9 +919,9 @@ export function buildRealGreenTrain(): TrainBuilderResult {
     {
       id: 'green-cab',
       trainId: 'green',
-      label: '东风 4D 驾驶室',
-      description: '近距离观察东风 4D 司机室与车头',
-      localPosition: [22.8, 3.1, -0.9],
+      label: '进入东风 4D 驾驶室',
+      description: '进入司机室看操作台与前方铁轨视野',
+      localPosition: [22.8, 3.2, -0.9],
       actionKey: 'cab',
     },
     {
@@ -555,17 +933,26 @@ export function buildRealGreenTrain(): TrainBuilderResult {
       actionKey: 'wheels',
     },
     {
+      id: 'green-door',
+      trainId: 'green',
+      label: '开关绿皮车车门',
+      description: '打开折页车门与踏板上下乘客',
+      localPosition: [0.7, 2.35, -1.55],
+      actionKey: 'door',
+    },
+    {
       id: 'green-cabin',
       trainId: 'green',
-      label: '透视 5 节绿皮客舱',
-      description: '透视车体查看真实客舱座椅与桌面',
-      localPosition: [-9.0, 2.55, -1.4],
-      actionKey: 'cutaway',
+      label: '进入绿皮客舱',
+      description: '走入车厢走廊看绿色硬座与茶桌',
+      localPosition: [-4.5, 2.55, -1.4],
+      actionKey: 'cabin',
     },
   ];
 
   let lastJointBucket = 0;
   let exhaustTimer = 0;
+  let doorAnim = 1;
 
   const triggerActionEffect = (action: string, { audio }: { audio: TrainAudioEngine }) => {
     if (action === 'whistle') {
@@ -579,7 +966,7 @@ export function buildRealGreenTrain(): TrainBuilderResult {
     const jointBucket = Math.floor(travelDistM / 25);
     if (jointBucket !== lastJointBucket) {
       lastJointBucket = jointBucket;
-      if (speedMs > 1.2) audio.playRailJointClack();
+      if (speedMs > 1.2) audio.playRailJointClack(speedMs / 24);
     }
 
     exhaustTimer += dt;
@@ -599,23 +986,26 @@ export function buildRealGreenTrain(): TrainBuilderResult {
       );
     }
 
-    const targetOp = state.cutawayMode ? 0.14 : 1.0;
+    doorAnim = THREE.MathUtils.lerp(doorAnim, state.doorsOpen ? 1 : 0, Math.min(1, dt * 6));
+    doorRig.update(doorAnim);
+    headlightRig.update(state.headlightsOn);
+
+    const targetOp = state.cutawayMode || state.engineHoodOpen ? 0.12 : 1.0;
     for (const m of cutawayMats) {
       m.opacity = THREE.MathUtils.lerp(m.opacity, targetOp, Math.min(1, dt * 8));
       m.depthWrite = m.opacity > 0.85;
     }
-
-    headSpot.intensity = state.headlightsOn ? 15 : 0;
   };
 
-  const dispose = () => {};
+  const dispose = () => {
+    gaugeTex.dispose();
+  };
 
   return { group, hotspots, triggerActionEffect, update, dispose };
 }
 
 // =========================================================================
-// TRAIN 3: 6-CAR DOUBLE-ENDED HIGH-SPEED ELECTRIC TRAINSET (~134m!)
-//          Front Power Head + 4 High-Speed Coaches + Rear Tail Power Head!
+// TRAIN 3: 6-CAR DOUBLE-ENDED HIGH-SPEED ELECTRIC TRAINSET (~134m)
 // =========================================================================
 export function buildRealHighSpeedTrain(): TrainBuilderResult {
   const group = new THREE.Group();
@@ -623,7 +1013,7 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
 
   let pantoNode: THREE.Object3D | null = null;
   let pantoBaseScaleY = 1;
-  const doorNodes: Array<{ node: THREE.Object3D; restZ: number }> = [];
+  const doorNodes: Array<{ node: THREE.Object3D; restX: number; stepDeltaX: number }> = [];
   let wiperNode: THREE.Object3D | null = null;
   let wiperRestRotZ = 0;
 
@@ -633,21 +1023,25 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
     targetLengthM: 19.6,
     centerX: 13.0,
     flip180: true,
-    cutawayNamePatterns: [/^Main Body/i, /^Roof Bits/i],
+    cutawayNamePatterns: [/^(Main[_ ]Body|Roof[_ ]Bits|Partition|Interior[_ ]Walls)/i],
     defaultAction: 'cab',
     defaultLabel: '高速动车组前流线车头与驾驶室',
     onLoaded: (res) => {
       cutawayMats.push(...res.cutawayMaterials);
       const pNode = res.namedNodes.get('Pantograph_33');
       if (pNode) {
+        pNode.scale.y = pNode.scale.y || 1;
         pantoNode = pNode;
-        pantoBaseScaleY = pNode.scale.y || 1;
+        pantoBaseScaleY = pNode.scale.y;
       }
-      for (const dName of ['Front Doors_13', 'Front Doors.001_26']) {
+      const invScale = 1 / Math.max(0.05, res.modelRoot.scale.x);
+      for (const dName of ['Front_Doors_13', 'Front_Doors001_26', 'Front Doors_13', 'Front Doors.001_26']) {
         const dn = res.namedNodes.get(dName);
-        if (dn) doorNodes.push({ node: dn, restZ: dn.position.z });
+        if (dn) {
+          doorNodes.push({ node: dn, restX: dn.position.x, stepDeltaX: 0.45 * invScale });
+        }
       }
-      const wNode = res.namedNodes.get('Windscreen Wipers_18');
+      const wNode = res.namedNodes.get('Windscreen_Wipers_18') ?? res.namedNodes.get('Windscreen Wipers_18');
       if (wNode) {
         wiperNode = wNode;
         wiperRestRotZ = wNode.rotation.z;
@@ -655,7 +1049,34 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
     },
   });
 
-  // Cars 2–5: 4 Matching White+Crimson High-Speed Passenger Coaches with Real Red Sculpted Seats!
+  // Illuminated HSR Digital Dual-Screen Cockpit Desk mounted cleanly inside Cockpit_21
+  const cabConsole = new THREE.Group();
+  cabConsole.position.set(21.25, 2.48, 0);
+  const screenTex = createLedDisplayTexture(0);
+  const consoleDesk = new THREE.Mesh(
+    new THREE.BoxGeometry(0.38, 0.16, 1.38),
+    new THREE.MeshStandardMaterial({ color: 0x222933, metalness: 0.45, roughness: 0.5 })
+  );
+  const mfdScreen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.34, 0.14),
+    new THREE.MeshBasicMaterial({ map: screenTex })
+  );
+  mfdScreen.position.set(-0.2, 0.08, -0.22);
+  mfdScreen.rotation.y = -Math.PI / 2;
+  mfdScreen.rotation.x = -0.35;
+  const mfdScreen2 = mfdScreen.clone();
+  mfdScreen2.position.z = 0.22;
+  const throttleStick = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.018, 0.022, 0.14, 8),
+    new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.35 })
+  );
+  throttleStick.position.set(-0.08, 0.15, -0.52);
+  const cabInteriorLight = new THREE.PointLight(0xeef6ff, 2.0, 6, 1.6);
+  cabInteriorLight.position.set(-0.55, 0.45, 0);
+  cabConsole.add(consoleDesk, mfdScreen, mfdScreen2, throttleStick, cabInteriorLight);
+  group.add(cabConsole);
+
+  // Cars 2–5: 4 Matching White+Crimson High-Speed Passenger Coaches with Real Red Sculpted Seats
   const coachPitch = 23.25;
   for (let i = 0; i < 4; i++) {
     const cx = -8.6 - i * coachPitch;
@@ -664,16 +1085,18 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
       targetLengthM: 23.0,
       centerX: cx,
       flip180: false,
-      cutawayNamePatterns: [/^Main Body/i, /^Ceiling/i],
+      cutawayNamePatterns: [/^(Main[_ ]Body|Ceiling|Partition|Rear[_ ]Lights)/i],
       defaultAction: 'cabin',
       defaultLabel: `第 ${i + 2} 节高速客舱车厢`,
       onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
     });
 
     if (i < 3) {
-      const hsLight = new THREE.PointLight(0xfff6e5, 4.4, 16, 1.4);
-      hsLight.position.set(cx, 3.0, 0);
-      group.add(hsLight);
+      const hsLightA = new THREE.PointLight(0xfff6e5, 2.4, 16, 1.8);
+      hsLightA.position.set(cx + 4.5, 3.25, 0);
+      const hsLightB = new THREE.PointLight(0xfff6e5, 2.4, 16, 1.8);
+      hsLightB.position.set(cx - 4.5, 3.25, 0);
+      group.add(hsLightA, hsLightB);
     }
   }
 
@@ -683,16 +1106,38 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
     targetLengthM: 19.6,
     centerX: -8.6 - 3 * coachPitch - 21.6,
     flip180: false,
-    cutawayNamePatterns: [/^Main Body/i, /^Roof Bits/i],
+    cutawayNamePatterns: [/^(Main[_ ]Body|Roof[_ ]Bits|Partition|Interior[_ ]Walls)/i],
     defaultAction: 'cabin',
     defaultLabel: '高速动车组尾车动力头',
     onLoaded: (res) => cutawayMats.push(...res.cutawayMaterials),
   });
 
-  const hsHeadSpot = new THREE.SpotLight(0xf0f8ff, 16, 68, Math.PI / 6, 0.45, 1.0);
-  hsHeadSpot.position.set(22.8, 1.9, 0);
-  hsHeadSpot.target.position.set(44, 0.2, 0);
-  group.add(hsHeadSpot, hsHeadSpot.target);
+  // Real Electric Sliding Plug Doors & Retractable Steps on HSR Coaches facing Platform 1 (-Z)
+  const doorRig = createCoachBoardingDoors(
+    group,
+    'plug',
+    [
+      { x: 1.35, z: -1.43 },
+      { x: -17.95, z: -1.43 },
+      { x: -21.9, z: -1.43 },
+    ],
+    0xeff3f7,
+    0xb91c24
+  );
+
+  // Visible Front High-Beam LED Projector Lenses + Light Cones on HSR Nose (x = 22.42)
+  const headlightRig = createVisibleHeadlightRig(
+    group,
+    0xf4f9ff,
+    [
+      { x: 22.42, y: 2.0, z: -0.78, radius: 0.13, hasCone: true },
+      { x: 22.42, y: 2.0, z: 0.78, radius: 0.13, hasCone: true },
+      { x: 22.44, y: 2.0, z: -0.58, radius: 0.09, hasCone: false },
+      { x: 22.44, y: 2.0, z: 0.58, radius: 0.09, hasCone: false },
+    ],
+    [22.8, 2.0, 0],
+    [46, 0.2, 0]
+  );
 
   // 27.5kV Overhead Grid Power Contact Energy Flow Orbs above Front Head's Pantograph (x = +8.1)
   const pantoWorldX = 8.1;
@@ -722,9 +1167,9 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
     {
       id: 'fuxing-cab',
       trainId: 'fuxing',
-      label: '高速驾驶舱',
-      description: '观察流线型车头驾驶室与雨刷',
-      localPosition: [20.9, 2.75, -0.8],
+      label: '进入高速驾驶舱',
+      description: '坐进驾驶舱查看数字双屏控制台与铁轨视野',
+      localPosition: [21.0, 2.75, -0.8],
       actionKey: 'cab',
     },
     {
@@ -736,19 +1181,29 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
       actionKey: 'wheels',
     },
     {
+      id: 'fuxing-door',
+      trainId: 'fuxing',
+      label: '开关塞拉车门',
+      description: '打开高速动车电控塞拉门与伸缩踏板',
+      localPosition: [1.35, 2.35, -1.52],
+      actionKey: 'door',
+    },
+    {
       id: 'fuxing-cabin',
       trainId: 'fuxing',
-      label: '透视 6 节编组客舱',
-      description: '透视车体查看多节客舱真实座椅与桌面',
+      label: '进入高铁客舱',
+      description: '走入客舱内部查看红色动车座椅与小桌板',
       localPosition: [-8.6, 2.55, -1.4],
-      actionKey: 'cutaway',
+      actionKey: 'cabin',
     },
   ];
 
   let pantoAnim = 1;
-  let doorAnim = 0;
+  let doorAnim = 1;
   let sparkTimer = 0;
   let prevGridPowered = true;
+  let lastJointBucket = 0;
+  let lastSpeedDisplay = -1;
 
   const triggerActionEffect = (
     action: string,
@@ -767,7 +1222,25 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
   };
 
   const update = (ctx: TrainUpdateContext) => {
-    const { dt, timeS, speedMs, state, particles, audio, contactWireZ } = ctx;
+    const { dt, timeS, speedMs, travelDistM, state, particles, audio, contactWireZ } = ctx;
+
+    const jointBucket = Math.floor(travelDistM / 50);
+    if (jointBucket !== lastJointBucket) {
+      lastJointBucket = jointBucket;
+      if (speedMs > 4) audio.playRailJointClack(speedMs / 22);
+    }
+
+    const kmhRound = Math.round(state.actualSpeedKmh);
+    if (Math.abs(kmhRound - lastSpeedDisplay) >= 4) {
+      lastSpeedDisplay = kmhRound;
+      const prevMap = (mfdScreen.material as THREE.MeshBasicMaterial).map;
+      const nextMap = createLedDisplayTexture(kmhRound);
+      (mfdScreen.material as THREE.MeshBasicMaterial).map = nextMap;
+      (mfdScreen.material as THREE.MeshBasicMaterial).needsUpdate = true;
+      (mfdScreen2.material as THREE.MeshBasicMaterial).map = nextMap;
+      (mfdScreen2.material as THREE.MeshBasicMaterial).needsUpdate = true;
+      prevMap?.dispose();
+    }
 
     pantoAnim = THREE.MathUtils.lerp(pantoAnim, state.pantographUp ? 1 : 0, Math.min(1, dt * 4));
     if (pantoNode) {
@@ -819,8 +1292,10 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
 
     doorAnim = THREE.MathUtils.lerp(doorAnim, state.doorsOpen ? 1 : 0, Math.min(1, dt * 6));
     for (const d of doorNodes) {
-      d.node.position.z = d.restZ + doorAnim * 0.35;
+      d.node.position.x = d.restX + doorAnim * d.stepDeltaX;
     }
+    doorRig.update(doorAnim);
+    headlightRig.update(state.headlightsOn);
 
     if (wiperNode) {
       wiperNode.rotation.z =
@@ -829,16 +1304,16 @@ export function buildRealHighSpeedTrain(): TrainBuilderResult {
           : wiperRestRotZ;
     }
 
-    const targetOp = state.cutawayMode ? 0.14 : 1.0;
+    const targetOp = state.cutawayMode ? 0.08 : 1.0;
     for (const m of cutawayMats) {
       m.opacity = THREE.MathUtils.lerp(m.opacity, targetOp, Math.min(1, dt * 8));
       m.depthWrite = m.opacity > 0.85;
     }
-
-    hsHeadSpot.intensity = state.headlightsOn ? 16 : 0;
   };
 
-  const dispose = () => {};
+  const dispose = () => {
+    (mfdScreen.material as THREE.MeshBasicMaterial).map?.dispose();
+  };
 
   return { group, hotspots, triggerActionEffect, update, dispose };
 }
