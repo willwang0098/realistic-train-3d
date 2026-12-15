@@ -1,0 +1,702 @@
+:root {
+  --swiss-white: #ffffff;
+  --swiss-neutral: #f7f7f8;
+  --swiss-ink: #111111;
+  --swiss-ink-muted: #555961;
+  --swiss-rule: #d2d5da;
+  --swiss-rule-strong: #111111;
+  --swiss-red: #e4002b;
+  --swiss-red-hover: #c40024;
+  --swiss-font: 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Arial', sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  font-family: var(--swiss-font);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Asymmetric Swiss Architectural Exhibition Shell: Top Grid Band + Live 3D Stage + Bottom Grid Deck */
+.swiss-shell {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  width: 100%;
+  height: 100dvh;
+  background: var(--swiss-white);
+}
+
+/* ===========================
+   TOP SWISS HAIRLINE GRID BAR
+   =========================== */
+.swiss-header {
+  display: grid;
+  grid-template-columns: 240px 1fr auto;
+  align-items: stretch;
+  background: var(--swiss-white);
+  border-bottom: 1px solid var(--swiss-rule-strong);
+  z-index: 20;
+}
+
+.swiss-brand {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 10px 18px;
+  border-right: 1px solid var(--swiss-rule-strong);
+  text-align: left;
+}
+
+.swiss-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--swiss-ink);
+  white-space: nowrap;
+}
+
+.swiss-gauge {
+  margin: 2px 0 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--swiss-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.swiss-train-nav {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: stretch;
+}
+
+.swiss-train-tab {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 18px;
+  border: none;
+  border-right: 1px solid var(--swiss-rule);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.swiss-train-tab:hover {
+  background: var(--swiss-neutral);
+}
+
+.swiss-train-tab.active {
+  background: var(--swiss-red);
+  color: var(--swiss-white);
+  border-right-color: var(--swiss-red);
+}
+
+.tab-index {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.swiss-train-tab.active .tab-index {
+  opacity: 1;
+}
+
+.tab-label {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+}
+
+.tab-code {
+  margin-left: auto;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--swiss-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.swiss-train-tab.active .tab-code {
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.swiss-tools {
+  display: flex;
+  align-items: stretch;
+  border-left: 1px solid var(--swiss-rule-strong);
+}
+
+.swiss-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 15px;
+  border: none;
+  border-right: 1px solid var(--swiss-rule);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.swiss-tool-btn:last-child {
+  border-right: none;
+}
+
+.swiss-tool-btn:hover {
+  background: var(--swiss-neutral);
+}
+
+.swiss-tool-btn.active {
+  color: var(--swiss-red);
+}
+
+/* ===========================
+   CENTER LIVE 3D APERTURE
+   =========================== */
+.swiss-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.viewport-3d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+.viewport-3d:active {
+  cursor: grabbing;
+}
+
+/* Asymmetric Top-Left Swiss Editorial Fact Cell anchored cleanly to stage corner */
+.swiss-caption {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 15;
+  width: 320px;
+  max-width: calc(100vw - 140px);
+  padding: 12px 16px;
+  background: var(--swiss-white);
+  border-right: 1px solid var(--swiss-rule-strong);
+  border-bottom: 1px solid var(--swiss-rule-strong);
+  text-align: left;
+  pointer-events: none;
+}
+
+.swiss-caption-title {
+  margin: 0 0 4px;
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--swiss-red);
+  letter-spacing: -0.01em;
+}
+
+.swiss-caption-body {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--swiss-ink);
+}
+
+/* Asymmetric Right-Edge Swiss Camera Matrix anchored cleanly to right border */
+.swiss-camera-strip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  width: 112px;
+  background: var(--swiss-white);
+  border-left: 1px solid var(--swiss-rule-strong);
+  border-bottom: 1px solid var(--swiss-rule-strong);
+}
+
+.swiss-cam-btn {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border: none;
+  border-bottom: 1px solid var(--swiss-rule);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.swiss-cam-btn:last-child {
+  border-bottom: none;
+}
+
+.swiss-cam-btn:hover {
+  background: var(--swiss-neutral);
+}
+
+.swiss-cam-btn.active {
+  background: var(--swiss-ink);
+  color: var(--swiss-white);
+}
+
+.cam-num {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  opacity: 0.55;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision Swiss Registration Crosshair Reticles on 3D Train Parts */
+.hotspots-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.swiss-reticle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 1px solid var(--swiss-ink);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+.reticle-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  background: var(--swiss-red);
+  color: var(--swiss-white);
+  flex-shrink: 0;
+}
+
+.reticle-cross {
+  position: relative;
+  width: 10px;
+  height: 10px;
+}
+
+.reticle-cross::before,
+.reticle-cross::after {
+  content: '';
+  position: absolute;
+  background: var(--swiss-white);
+}
+
+.reticle-cross::before {
+  top: 4px;
+  left: 0;
+  right: 0;
+  height: 2px;
+}
+
+.reticle-cross::after {
+  left: 4px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+}
+
+.reticle-text {
+  display: none;
+  padding: 0 9px;
+}
+
+.swiss-reticle:hover,
+.swiss-reticle:focus-visible {
+  border-color: var(--swiss-red);
+  z-index: 18;
+}
+
+.swiss-reticle:hover .reticle-text,
+.swiss-reticle:focus-visible .reticle-text {
+  display: inline;
+}
+
+/* ===========================
+   BOTTOM SWISS DEPARTURE DECK (ASYMMETRIC GRID + MONUMENTAL SPEED NUMERAL)
+   =========================== */
+.swiss-deck {
+  display: grid;
+  grid-template-columns: 240px 260px 1fr;
+  align-items: stretch;
+  background: var(--swiss-white);
+  border-top: 1px solid var(--swiss-rule-strong);
+  z-index: 20;
+}
+
+/* Signature Differentiator: Monumental Swiss Timetable Speed Cell */
+.swiss-speed-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 18px 12px;
+  border-right: 1px solid var(--swiss-rule-strong);
+  background: var(--swiss-neutral);
+  text-align: left;
+}
+
+.speed-figure-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.speed-monumental {
+  font-size: clamp(2.1rem, 3.4vw, 2.85rem);
+  font-weight: 700;
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+  color: var(--swiss-ink);
+}
+
+.speed-unit {
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--swiss-ink-muted);
+}
+
+.speed-status {
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--swiss-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 1px -> 3px Swiss Red Velocity Rule Bar spanning cell width */
+.speed-meter-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--swiss-rule);
+}
+
+.speed-meter-fill {
+  height: 100%;
+  background: var(--swiss-red);
+  transition: width 120ms linear;
+}
+
+/* Drive & Throttle Cell */
+.swiss-drive-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  border-right: 1px solid var(--swiss-rule-strong);
+  background: var(--swiss-white);
+  text-align: left;
+}
+
+.drive-btn-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.swiss-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--swiss-red);
+  background: var(--swiss-red);
+  color: var(--swiss-white);
+  font-family: var(--swiss-font);
+  font-size: 0.875rem;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out;
+}
+
+.swiss-primary-btn:hover {
+  background: var(--swiss-red-hover);
+}
+
+.swiss-secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--swiss-rule-strong);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out;
+}
+
+.swiss-secondary-btn:hover {
+  background: var(--swiss-neutral);
+}
+
+.throttle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--swiss-ink-muted);
+}
+
+.swiss-slider {
+  flex: 1;
+  height: 4px;
+  accent-color: var(--swiss-red);
+  cursor: pointer;
+}
+
+/* Interactive Mechanical Part Matrix */
+.swiss-parts-cell {
+  display: flex;
+  align-items: stretch;
+  background: var(--swiss-white);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.swiss-parts-cell::-webkit-scrollbar {
+  display: none;
+}
+
+.swiss-part-btn {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+  min-width: 92px;
+  flex: 1;
+  padding: 10px 14px;
+  border: none;
+  border-right: 1px solid var(--swiss-rule);
+  background: var(--swiss-white);
+  color: var(--swiss-ink);
+  font-family: var(--swiss-font);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.swiss-part-btn:last-child {
+  border-right: none;
+}
+
+.swiss-part-btn:hover {
+  background: var(--swiss-neutral);
+}
+
+.swiss-part-btn.on {
+  background: var(--swiss-ink);
+  color: var(--swiss-white);
+}
+
+.part-state-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--swiss-ink-muted);
+}
+
+.swiss-part-btn.on .part-state-line {
+  color: var(--swiss-red);
+}
+
+.part-name {
+  margin-top: 8px;
+  font-size: 0.875rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+/* ===========================
+   RESPONSIVE MOBILE SWISS GRID (<= 960px)
+   =========================== */
+@media (max-width: 960px) {
+  .swiss-header {
+    grid-template-columns: 1fr auto;
+    grid-template-rows: auto auto;
+  }
+
+  .swiss-brand {
+    padding: 8px 12px;
+    border-right: none;
+    border-bottom: 1px solid var(--swiss-rule);
+  }
+
+  .swiss-gauge {
+    display: none;
+  }
+
+  .swiss-tools {
+    border-left: 1px solid var(--swiss-rule);
+    border-bottom: 1px solid var(--swiss-rule);
+  }
+
+  .swiss-tool-btn {
+    padding: 0 10px;
+  }
+
+  .swiss-tool-btn span {
+    display: none;
+  }
+
+  .swiss-train-nav {
+    grid-column: 1 / -1;
+  }
+
+  .swiss-train-tab {
+    padding: 9px 10px;
+    gap: 5px;
+  }
+
+  .tab-code {
+    display: none;
+  }
+
+  .tab-label {
+    font-size: 0.8125rem;
+  }
+
+  .swiss-caption {
+    width: 240px;
+    padding: 8px 10px;
+  }
+
+  .swiss-camera-strip {
+    width: 84px;
+  }
+
+  .swiss-cam-btn {
+    padding: 7px 8px;
+    font-size: 0.8125rem;
+  }
+
+  .cam-num {
+    display: none;
+  }
+
+  .swiss-deck {
+    grid-template-columns: 130px 1fr;
+    grid-template-rows: auto auto;
+  }
+
+  .swiss-speed-cell {
+    padding: 8px 10px 10px;
+    border-bottom: 1px solid var(--swiss-rule-strong);
+  }
+
+  .speed-monumental {
+    font-size: 1.85rem;
+  }
+
+  .swiss-drive-cell {
+    padding: 8px 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--swiss-rule-strong);
+  }
+
+  .swiss-parts-cell {
+    grid-column: 1 / -1;
+  }
+
+  .swiss-part-btn {
+    min-width: 78px;
+    padding: 8px 10px;
+  }
+
+  .part-name {
+    margin-top: 4px;
+    font-size: 0.8125rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swiss-train-tab,
+  .swiss-tool-btn,
+  .swiss-cam-btn,
+  .swiss-reticle,
+  .swiss-primary-btn,
+  .swiss-secondary-btn,
+  .swiss-part-btn,
+  .speed-meter-fill {
+    transition: none;
+  }
+}
